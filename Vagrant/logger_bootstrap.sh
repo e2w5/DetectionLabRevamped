@@ -134,17 +134,44 @@ EOF
     sleep 1
   done
 }
-install_splunk() {
-  if [ -x "/opt/splunk/bin/splunk" ]; then
-    SPLUNK_INSTALLED=1
-    CURRENT_VERSION=$(/opt/splunk/bin/splunk version 2>/dev/null | awk '{print $2}')
-    echo "[$(date +%H:%M:%S)]: Splunk is already installed (version ${CURRENT_VERSION:-unknown})"
-  else
-    SPLUNK_INSTALLED=0
-    CURRENT_VERSION=""
-    echo "[$(date +%H:%M:%S)]: Splunk is not installed. Proceeding with installation..."
-  fi
+# Splunk 10 refuses to run as root, so every splunkd process and CLI call uses the splunk account
+run_splunk() {
+  sudo -H -u splunk /opt/splunk/bin/splunk "$@"
+}
 
+stop_splunk() {
+  systemctl stop splunk 2>/dev/null
+  # "splunk stop" can report success without stopping anything, for example while Splunk migrates its
+  # databases after an upgrade. Check the process itself and try again for up to 10 minutes.
+  for _ in $(seq 1 60); do
+    pgrep -x splunkd >/dev/null || return 0
+    if pgrep -u splunk -x splunkd >/dev/null; then
+      run_splunk stop
+    fi
+    # Older boxes ship with splunkd running as root, which only root can stop
+    if pgrep -u root -x splunkd >/dev/null; then
+      /opt/splunk/bin/splunk stop --accept-license --answer-yes --no-prompt
+    fi
+    pgrep -x splunkd >/dev/null || return 0
+    sleep 10
+  done
+  echo "[$(date +%H:%M:%S)]: Unable to stop Splunk. Exiting."
+  exit 1
+}
+
+# The Ubuntu installer leaves about half of the disk unallocated. Splunk stops indexing below 5 GB free.
+extend_root_disk() {
+  local lv=/dev/ubuntu-vg/ubuntu-lv size_gb free_gb
+  [ -e "$lv" ] || return 0
+  size_gb=$(df --output=size -BG / | tail -1 | tr -dc '0-9')
+  free_gb=$(vgs --noheadings --units g --nosuffix -o vg_free ubuntu-vg | tr -d ' ' | cut -d. -f1)
+  if [ "${size_gb:-0}" -lt 45 ] && [ "${free_gb:-0}" -ge 20 ]; then
+    echo "[$(date +%H:%M:%S)]: Adding 20 GB to the root filesystem..."
+    lvextend -r -L +20G "$lv"
+  fi
+}
+
+download_splunk() {
   # Get download.splunk.com into the DNS cache. Sometimes resolution randomly fails during wget below
   dig @8.8.8.8 download.splunk.com >/dev/null
   dig @8.8.8.8 splunk.com >/dev/null
@@ -187,6 +214,26 @@ PY
     echo "Something went wrong while trying to download Splunk. This script cannot continue. Exiting."
     exit 1
   fi
+}
+
+install_splunk() {
+  if [ -x "/opt/splunk/bin/splunk" ]; then
+    SPLUNK_INSTALLED=1
+    CURRENT_VERSION=$(/opt/splunk/bin/splunk version 2>/dev/null | awk '{print $2}')
+    echo "[$(date +%H:%M:%S)]: Splunk is already installed (version ${CURRENT_VERSION:-unknown})"
+  else
+    SPLUNK_INSTALLED=0
+    CURRENT_VERSION=""
+    echo "[$(date +%H:%M:%S)]: Splunk is not installed. Proceeding with installation..."
+  fi
+
+  # Automatic upgrades made builds differ from day to day, and some releases cannot be upgraded unattended
+  if [[ $SPLUNK_INSTALLED -eq 1 ]] && [[ -n "$CURRENT_VERSION" ]] && [[ "$SPLUNK_UPGRADE" != "1" ]]; then
+    echo "[$(date +%H:%M:%S)]: Keeping this version. Set SPLUNK_UPGRADE=1 in logger_variables.sh to install the latest one."
+    TARGET_VERSION="$CURRENT_VERSION"
+  else
+    download_splunk
+  fi
 
   INSTALL_REASON="fresh install"
   INSTALL_REQUIRED=1
@@ -202,7 +249,9 @@ PY
 
   if [[ $INSTALL_REQUIRED -eq 1 ]]; then
     if [[ $SPLUNK_INSTALLED -eq 1 ]]; then
-      /opt/splunk/bin/splunk stop --accept-license --answer-yes --no-prompt || true
+      stop_splunk
+      # The installer checks the existing files as the splunk user and aborts if it cannot read them
+      chown -R splunk:splunk /opt/splunk
     fi
 
     if ! dpkg -i "$SPLUNK_DEB_PATH" >/dev/null; then
@@ -210,23 +259,24 @@ PY
       exit 1
     fi
 
-    /opt/splunk/bin/splunk start --accept-license --answer-yes --no-prompt --seed-passwd changeme
+    chown -R splunk:splunk /opt/splunk
+    run_splunk start --accept-license --answer-yes --no-prompt --seed-passwd changeme
 
     if [[ "$INSTALL_REASON" == "fresh install" ]]; then
-      /opt/splunk/bin/splunk add index wineventlog -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index osquery -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index osquery-status -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index sysmon -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index powershell -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index zeek -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index suricata -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index threathunting -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index evtx_attack_samples -auth 'admin:changeme'
-      /opt/splunk/bin/splunk add index msexchange -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_forwarder/splunk-add-on-for-microsoft-windows_700.tgz -auth 'admin:changeme'
+      run_splunk add index wineventlog -auth 'admin:changeme'
+      run_splunk add index osquery -auth 'admin:changeme'
+      run_splunk add index osquery-status -auth 'admin:changeme'
+      run_splunk add index sysmon -auth 'admin:changeme'
+      run_splunk add index powershell -auth 'admin:changeme'
+      run_splunk add index zeek -auth 'admin:changeme'
+      run_splunk add index suricata -auth 'admin:changeme'
+      run_splunk add index threathunting -auth 'admin:changeme'
+      run_splunk add index evtx_attack_samples -auth 'admin:changeme'
+      run_splunk add index msexchange -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_forwarder/splunk-add-on-for-microsoft-windows_700.tgz -auth 'admin:changeme'
       # Install the current Sysmon TA so XML fields are parsed on the indexer
       if [ -d /opt/splunk/etc/apps/Splunk_TA_microsoft_sysmon ]; then
-        /opt/splunk/bin/splunk remove app Splunk_TA_microsoft_sysmon -auth 'admin:changeme' || true
+        run_splunk remove app Splunk_TA_microsoft_sysmon -auth 'admin:changeme' || true
         rm -rf /opt/splunk/etc/apps/Splunk_TA_microsoft_sysmon
       fi
 
@@ -245,28 +295,22 @@ PY
         mkdir -p "$SYS_TA_TMP"
         cp -R "$SYS_TA_SRC"/* "$SYS_TA_TMP"
         tar -C "$SYS_TA_TMP" -czf /tmp/TA-microsoft-sysmon.tgz .
-        /opt/splunk/bin/splunk install app /tmp/TA-microsoft-sysmon.tgz -auth 'admin:changeme' -update 1
+        run_splunk install app /tmp/TA-microsoft-sysmon.tgz -auth 'admin:changeme' -update 1
       fi
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/asn-lookup-generator_110.tgz -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/lookup-file-editor_331.tgz -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/splunk-add-on-for-zeek-aka-bro_400.tgz -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/force-directed-app-for-splunk_200.tgz -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/punchcard-custom-visualization_130.tgz -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/sankey-diagram-custom-visualization_130.tgz -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/link-analysis-app-for-splunk_161.tgz -auth 'admin:changeme'
-      /opt/splunk/bin/splunk install app /vagrant/resources/splunk_server/threathunting_1492.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/asn-lookup-generator_110.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/lookup-file-editor_331.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/splunk-add-on-for-zeek-aka-bro_400.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/force-directed-app-for-splunk_200.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/punchcard-custom-visualization_130.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/sankey-diagram-custom-visualization_130.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/link-analysis-app-for-splunk_161.tgz -auth 'admin:changeme'
+      run_splunk install app /vagrant/resources/splunk_server/threathunting_1492.tgz -auth 'admin:changeme'
       echo 'python.version = python3' >>/opt/splunk/etc/apps/TA-asngen/default/commands.conf
 
       if [ -n "$MAXMIND_LICENSE" ]; then
         mkdir -p /opt/splunk/etc/apps/TA-asngen/local
         cp /opt/splunk/etc/apps/TA-asngen/default/asngen.conf /opt/splunk/etc/apps/TA-asngen/local/asngen.conf
         sed -i "s/license_key =/license_key = $MAXMIND_LICENSE/g" /opt/splunk/etc/apps/TA-asngen/local/asngen.conf
-      fi
-
-      if [ -n "$BASE64_ENCODED_SPLUNK_LICENSE" ]; then
-        echo "$BASE64_ENCODED_SPLUNK_LICENSE" | base64 -d >/tmp/Splunk.License
-        /opt/splunk/bin/splunk add licenses /tmp/Splunk.License -auth 'admin:changeme'
-        rm /tmp/Splunk.License
       fi
 
       cp /vagrant/resources/splunk_server/windows_ta_props.conf /opt/splunk/etc/apps/Splunk_TA_windows/default/props.conf
@@ -308,15 +352,13 @@ enableSplunkWebSSL = true" >/opt/splunk/etc/system/local/web.conf
         mkdir -p "/opt/splunk/etc/apps/search/local/data/ui/views"
       fi
       cp /vagrant/resources/splunk_server/logger_dashboard.xml /opt/splunk/etc/apps/search/local/data/ui/views || echo "Unable to find dashboard"
-      /opt/splunk/bin/splunk restart
-      /opt/splunk/bin/splunk enable boot-start
-    else
-      /opt/splunk/bin/splunk restart
+      chown -R splunk:splunk /opt/splunk
+      run_splunk restart
     fi
   else
-    if ! /opt/splunk/bin/splunk status >/dev/null 2>&1; then
-      /opt/splunk/bin/splunk start --accept-license --answer-yes --no-prompt || true
-    fi
+    stop_splunk
+    chown -R splunk:splunk /opt/splunk
+    run_splunk start --accept-license --answer-yes --no-prompt || true
   fi
 
   # Include Splunk and Zeek in the PATH
@@ -975,8 +1017,8 @@ configure_splunk_inputs() {
   crudini --set /opt/splunk/etc/apps/search/local/props.conf suricata:json TRUNCATE 0
 
   # Fleet
-  /opt/splunk/bin/splunk add monitor "/var/log/fleet/osquery_result" -index osquery -sourcetype 'osquery:json' -auth 'admin:changeme' --accept-license --answer-yes --no-prompt
-  /opt/splunk/bin/splunk add monitor "/var/log/fleet/osquery_status" -index osquery-status -sourcetype 'osquery:status' -auth 'admin:changeme' --accept-license --answer-yes --no-prompt
+  run_splunk add monitor "/var/log/fleet/osquery_result" -index osquery -sourcetype 'osquery:json' -auth 'admin:changeme' --accept-license --answer-yes --no-prompt
+  run_splunk add monitor "/var/log/fleet/osquery_status" -index osquery-status -sourcetype 'osquery:status' -auth 'admin:changeme' --accept-license --answer-yes --no-prompt
 
   # Zeek - using direct file method instead of crudini to avoid escape issues
   mkdir -p /opt/splunk/etc/apps/Splunk_TA_bro/local
@@ -989,9 +1031,51 @@ blacklist = .*communication\.log$|.*stderr\.log$
 disabled = 0
 EOF
 
-  # Ensure permissions are correct and restart splunk
-  chown -R splunk:splunk /opt/splunk/etc/apps/Splunk_TA_bro
-  /opt/splunk/bin/splunk restart
+  finalize_splunk
+}
+
+# The Vagrantfile uploads Boxes/Splunk.License to /tmp when that file exists. Never commit a license.
+install_splunk_license() {
+  if [ -n "$BASE64_ENCODED_SPLUNK_LICENSE" ]; then
+    echo "$BASE64_ENCODED_SPLUNK_LICENSE" | base64 -d >/tmp/Splunk.License
+  fi
+  if [ -s /tmp/Splunk.License ]; then
+    echo "[$(date +%H:%M:%S)]: Installing the Splunk license..."
+    mkdir -p /opt/splunk/etc/licenses/enterprise
+    install -m 600 /tmp/Splunk.License /opt/splunk/etc/licenses/enterprise/splunk.license
+    rm -f /tmp/Splunk.License
+  elif [ -s /opt/splunk/etc/licenses/enterprise/splunk.license ]; then
+    echo "[$(date +%H:%M:%S)]: Keeping the installed Splunk license."
+  else
+    echo "[$(date +%H:%M:%S)]: No Splunk license supplied. Searches stop working when the trial license expires."
+  fi
+}
+
+finalize_splunk() {
+  echo "[$(date +%H:%M:%S)]: Configuring Splunk to run as the splunk user..."
+  # Zeek logs are only readable by the zeek group
+  if getent group zeek >/dev/null; then
+    usermod -aG zeek splunk
+  fi
+  stop_splunk
+  install_splunk_license
+  chown -R splunk:splunk /opt/splunk
+  /opt/splunk/bin/splunk disable boot-start --run-as-root >/dev/null 2>&1
+  # Older Splunk releases may not know --run-as-root
+  /opt/splunk/bin/splunk enable boot-start -user splunk --accept-license --answer-yes --no-prompt --run-as-root ||
+    /opt/splunk/bin/splunk enable boot-start -user splunk --accept-license --answer-yes --no-prompt
+  systemctl daemon-reload
+  systemctl start splunk
+
+  for _ in $(seq 1 60); do
+    if [ "$(ss -ltnH | grep -cE ':(8000|8089|9997) ')" -ge 3 ]; then
+      echo "[$(date +%H:%M:%S)]: Splunk is running and listening on ports 8000, 8089 and 9997."
+      return 0
+    fi
+    sleep 2
+  done
+  echo "[$(date +%H:%M:%S)]: Splunk is not listening on ports 8000, 8089 and 9997. Check /opt/splunk/var/log/splunk/splunkd.log."
+  exit 1
 }
 
 main() {
@@ -1000,6 +1084,7 @@ main() {
   modify_motd
   test_prerequisites
   fix_eth1_static_ip
+  extend_root_disk
   install_splunk
   download_palantir_osquery_config
   install_fleet_import_osquery_config

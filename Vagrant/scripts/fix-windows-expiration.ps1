@@ -37,19 +37,22 @@ Try {
 If ($days_left -as [int] -lt 30) {
   write-host "$('[{0:HH:mm}]' -f (Get-Date)) $days_left days remaining before expiration"
   write-host "$('[{0:HH:mm}]' -f (Get-Date)) Less than 30 days remaining before Windows expiration. Attempting to rearm..."
-  Try {
-    # The TrustedInstaller service MUST be running for activation to succeed
-    Set-Service TrustedInstaller -StartupType Automatic
-    Start-Service TrustedInstaller
-    Start-Sleep 10
-    # Attempt to activate
-    cscript c:\windows\system32\slmgr.vbs /ato
-  } Catch {
-    Try {
-      cscript c:\windows\system32\slmgr.vbs /rearm
-    } Catch {
-      Write-Host "$('[{0:HH:mm}]' -f (Get-Date)) Something went wrong trying to re-arm the image..."
-    }
+  $startMode = (Get-CimInstance Win32_Service -Filter "Name='TrustedInstaller'").StartMode
+  # The TrustedInstaller service MUST be running for activation to succeed
+  Set-Service TrustedInstaller -StartupType Automatic
+  Start-Service TrustedInstaller
+  Start-Sleep 10
+  # Attempt to activate
+  cscript c:\windows\system32\slmgr.vbs /ato
+  # slmgr reports errors as text instead of throwing, so check the license itself (1 = licensed)
+  $license = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL"
+  If ($license.LicenseStatus -ne 1) {
+    Write-Host "$('[{0:HH:mm}]' -f (Get-Date)) Activation did not complete. Re-arming the evaluation. Restart Windows and run this script again to activate it."
+    cscript c:\windows\system32\slmgr.vbs /rearm
+  }
+  If ($startMode -eq 'Disabled') {
+    Stop-Service TrustedInstaller -ErrorAction SilentlyContinue
+    Set-Service TrustedInstaller -StartupType Disabled
   }
 } 
 Else {

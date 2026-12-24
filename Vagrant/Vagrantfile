@@ -15,10 +15,28 @@ def find_local_box(local_filename)
 end
 
 
-def configure_box(cfg, name:, local_filename:, local_version: nil, version: nil, fallback_version: nil)
+# Boxes in Boxes/prebuilt are finished VMs: they start without being provisioned.
+# Set DETECTIONLAB_FULL_BUILD=1 to ignore them and build from the base boxes.
+def prebuilt_box(vm_name)
+  return nil if ENV["DETECTIONLAB_FULL_BUILD"] == "1"
+  find_local_box("prebuilt/#{vm_name}.box")
+end
+
+
+def use_prebuilt_box(cfg, vm_name)
+  local_path = prebuilt_box(vm_name)
+  return unless local_path
+  cfg.vm.box = "detectionlab/#{vm_name}-prebuilt"
+  cfg.vm.box_url = "file://#{local_path.tr('\\', '/')}"
+  cfg.vm.box_version = nil
+  cfg.vm.provisioners.clear
+end
+
+
+def configure_box(cfg, name:, local_filename:, local_name: name, local_version: nil, version: nil, fallback_version: nil)
   local_path = find_local_box(local_filename)
   if local_path
-    cfg.vm.box = name
+    cfg.vm.box = local_name
     cfg.vm.box_url = "file://#{local_path.tr('\\', '/')}"
     cfg.vm.box_version = local_version if local_version
   else
@@ -33,6 +51,8 @@ Vagrant.configure("2") do |config|
   config.vm.define "logger" do |cfg|
     configure_box(cfg, name: "bento/ubuntu-24.04", local_filename: "logger.box")
     cfg.vm.hostname = "logger"
+    splunk_license = find_local_box("Splunk.License")
+    cfg.vm.provision "file", source: splunk_license, destination: "/tmp/Splunk.License" if splunk_license
     cfg.vm.provision :shell, path: "logger_bootstrap.sh"
     cfg.vm.network :private_network, ip: "192.168.57.105", gateway: "192.168.57.1", dns: "8.8.8.8"
 
@@ -48,10 +68,13 @@ Vagrant.configure("2") do |config|
       vb.customize ["modifyvm", :id, "--natdnshostresolver1", "on"]
       vb.customize ["setextradata", "global", "GUI/SuppressMessages", "all" ]
     end
+
+    use_prebuilt_box(cfg, "logger")
   end
 
   config.vm.define "dc" do |cfg|
-    configure_box(cfg, name: "stromweld/windows-2022", local_filename: "dc.box", version: "202308.09.0", fallback_version: "202212.26.0")
+    # A local box needs its own name. Otherwise dc and wef can be built from each other's box.
+    configure_box(cfg, name: "stromweld/windows-2022", local_filename: "dc.box", local_name: "detectionlab/dc-base", version: "202308.09.0", fallback_version: "202212.26.0")
     cfg.vm.hostname = "dc"
     cfg.vm.boot_timeout = 600
     cfg.winrm.transport = :plaintext
@@ -71,7 +94,6 @@ Vagrant.configure("2") do |config|
     cfg.vm.provision "reload"
     cfg.vm.provision "shell", path: "scripts/download_palantir_wef.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "shell", path: "scripts/install-utilities.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
-    cfg.vm.provision "shell", path: "scripts/install-redteam.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "shell", path: "scripts/install-redteam.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "shell", path: "scripts/install-splunkuf.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
     
@@ -105,10 +127,11 @@ Vagrant.configure("2") do |config|
       vb.customize ["setextradata", "global", "GUI/SuppressMessages", "all" ]
     end
 
+    use_prebuilt_box(cfg, "dc")
   end
 
   config.vm.define "wef" do |cfg|
-    configure_box(cfg, name: "stromweld/windows-2022", local_filename: "wef.box", version: "202308.09.0", fallback_version: "202212.26.0")
+    configure_box(cfg, name: "stromweld/windows-2022", local_filename: "wef.box", local_name: "detectionlab/wef-base", version: "202308.09.0", fallback_version: "202212.26.0")
     cfg.vm.hostname = "wef"
     cfg.vm.boot_timeout = 1200
     cfg.vm.communicator = "winrm"
@@ -133,6 +156,8 @@ Vagrant.configure("2") do |config|
     cfg.vm.provision "shell", path: "scripts/fix-second-network.ps1", privileged: true, args: "-ip 192.168.57.103 -dns 8.8.8.8 -gateway 192.168.57.1", powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "shell", path: "scripts/provision.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "reload"
+    # Completes the evaluation activation after the restart
+    cfg.vm.provision "shell", path: "scripts/fix-windows-expiration.ps1", privileged: true, powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "shell", path: "scripts/download_palantir_wef.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "shell", inline: 'wevtutil el | Select-String -notmatch "Microsoft-Windows-LiveId" | Foreach-Object {wevtutil cl "$_"}', privileged: false, powershell_args: POWERSHELL_ARGS
     cfg.vm.provision "shell", path: "scripts/install-wefsubscriptions.ps1", privileged: false, powershell_args: POWERSHELL_ARGS
@@ -162,6 +187,7 @@ Vagrant.configure("2") do |config|
       vb.customize ["setextradata", "global", "GUI/SuppressMessages", "all" ]
     end
 
+    use_prebuilt_box(cfg, "wef")
   end
 
   config.vm.define "win11" do |cfg|
@@ -207,8 +233,7 @@ Vagrant.configure("2") do |config|
       vb.customize ["modifyvm", :id, "--natdnshostresolver1", "on"]
       vb.customize ["setextradata", "global", "GUI/SuppressMessages", "all" ]
     end
+
+    use_prebuilt_box(cfg, "win11")
   end
 end
-
-
-

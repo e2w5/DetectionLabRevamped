@@ -9,3 +9,5 @@ export MAXMIND_LICENSE=""
 # Then, simply paste below:
 export BASE64_ENCODED_SPLUNK_LICENSE=""
 
+# Uncomment to upgrade the Splunk version in the box to the latest release
+# export SPLUNK_UPGRADE=1

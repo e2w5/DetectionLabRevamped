@@ -22,3 +22,4 @@ Proxmox/Packer/packer_cache/*
 Proxmox/Packer/variables.json
 Proxmox/Packer/downloaded_additional_iso_path_?/*
 variables.json
+*.[Ll]icense

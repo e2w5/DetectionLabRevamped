@@ -73,6 +73,14 @@ Remove-Item -Path $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path (Join-Path $targetDir 'local')
 Copy-Item c:\vagrant\resources\splunk_forwarder\wef_inputs.conf $inputsPath -Force
 
+# Move-Item keeps the permissions of the temp folder, which lock out the forwarder's service account.
+# Without this, the forwarder never reads inputs.conf and the wineventlog index stays empty.
+& icacls.exe $targetDir /grant 'NT SERVICE\SplunkForwarder:(OI)(CI)F' /T /Q
+If ($LASTEXITCODE -ne 0) {
+  Write-Host "$('[{0:HH:mm}]' -f (Get-Date)) Unable to give the Splunk forwarder access to $targetDir"
+  exit 1
+}
+
 # Add a check here to make sure the TA was installed correctly
 Write-Host "$('[{0:HH:mm}]' -f (Get-Date)) Sleeping for 15 seconds"
 Start-Sleep -s 15
