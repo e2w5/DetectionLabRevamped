@@ -22,9 +22,14 @@ EOF
 
 # Source variables from logger_variables.sh
 # shellcheck disable=SC1091
-source /vagrant/logger_variables.sh 2>/dev/null ||
-  source /home/vagrant/logger_variables.sh 2>/dev/null ||
+# Git on Windows gives this file CRLF line endings. Remove the CRs, or they become part of the values.
+if [ -f /vagrant/logger_variables.sh ]; then
+  source <(tr -d '\r' </vagrant/logger_variables.sh)
+elif [ -f /home/vagrant/logger_variables.sh ]; then
+  source <(tr -d '\r' </home/vagrant/logger_variables.sh)
+else
   echo "Unable to locate logger_variables.sh"
+fi
 
 if [ -z "$MAXMIND_LICENSE" ]; then
   echo "Note: You have not entered a MaxMind API key in logger_variables.sh, so the ASNgen Splunk app may not work correctly."
@@ -274,29 +279,12 @@ install_splunk() {
       run_splunk add index evtx_attack_samples -auth 'admin:changeme'
       run_splunk add index msexchange -auth 'admin:changeme'
       run_splunk install app /vagrant/resources/splunk_forwarder/splunk-add-on-for-microsoft-windows_700.tgz -auth 'admin:changeme'
-      # Install the current Sysmon TA so XML fields are parsed on the indexer
+      # The Sysmon add-on extracts the fields from Sysmon events
       if [ -d /opt/splunk/etc/apps/Splunk_TA_microsoft_sysmon ]; then
         run_splunk remove app Splunk_TA_microsoft_sysmon -auth 'admin:changeme' || true
         rm -rf /opt/splunk/etc/apps/Splunk_TA_microsoft_sysmon
       fi
-
-      SYS_TA_URL=${SPLUNK_SYS_MON_TA_URL:-"https://github.com/splunk/TA-microsoft-sysmon/archive/refs/heads/main.zip"}
-      SYS_TA_ZIP=/tmp/TA-microsoft-sysmon.zip
-      SYS_TA_TMP=/tmp/TA-microsoft-sysmon
-
-      rm -f "$SYS_TA_ZIP"
-      rm -rf "$SYS_TA_TMP"
-      curl -sSL "$SYS_TA_URL" -o "$SYS_TA_ZIP"
-      unzip -q "$SYS_TA_ZIP" -d /tmp
-      SYS_TA_SRC=$(find /tmp -maxdepth 1 -type d -name 'TA-microsoft-sysmon*' | head -n 1)
-      if [ -z "$SYS_TA_SRC" ]; then
-        echo "[splunk] Failed to download Sysmon TA from $SYS_TA_URL" >&2
-      else
-        mkdir -p "$SYS_TA_TMP"
-        cp -R "$SYS_TA_SRC"/* "$SYS_TA_TMP"
-        tar -C "$SYS_TA_TMP" -czf /tmp/TA-microsoft-sysmon.tgz .
-        run_splunk install app /tmp/TA-microsoft-sysmon.tgz -auth 'admin:changeme' -update 1
-      fi
+      run_splunk install app /vagrant/resources/splunk_server/splunk-add-on-for-microsoft-sysmon_1062.tgz -auth 'admin:changeme'
       run_splunk install app /vagrant/resources/splunk_server/asn-lookup-generator_110.tgz -auth 'admin:changeme'
       run_splunk install app /vagrant/resources/splunk_server/lookup-file-editor_331.tgz -auth 'admin:changeme'
       run_splunk install app /vagrant/resources/splunk_server/splunk-add-on-for-zeek-aka-bro_400.tgz -auth 'admin:changeme'
@@ -314,7 +302,6 @@ install_splunk() {
       fi
 
       cp /vagrant/resources/splunk_server/windows_ta_props.conf /opt/splunk/etc/apps/Splunk_TA_windows/default/props.conf
-      cp /vagrant/resources/splunk_server/sysmon_ta_props.conf /opt/splunk/etc/apps/TA-microsoft-sysmon/default/props.conf
       mkdir -p /opt/splunk/etc/apps/Splunk_TA_bro/local && cp /vagrant/resources/splunk_server/zeek_ta_props.conf /opt/splunk/etc/apps/Splunk_TA_bro/local/props.conf
       cp /vagrant/resources/splunk_server/macros.conf /opt/splunk/etc/apps/ThreatHunting/default/macros.conf
       sed -i 's/index=windows/`windows`/g' /opt/splunk/etc/apps/ThreatHunting/default/data/ui/views/computer_investigator.xml
@@ -616,87 +603,49 @@ install_fleet_import_osquery_config() {
 }
 
 install_velociraptor() {
-  echo "[$(date +%H:%M:%S)]: Installing Velociraptor..."
-  if [ ! -d "/opt/velociraptor" ]; then
-    mkdir /opt/velociraptor || echo "Dir already exists"
-  fi
-  echo "[$(date +%H:%M:%S)]: Attempting to determine the URL for the latest release of Velociraptor"
-  LATEST_VELOCIRAPTOR_LINUX_URL=$(curl -sL https://github.com/Velocidex/velociraptor/releases/ | grep linux-amd64 | grep href | head -1 | cut -d '"' -f 2 | sed 's#^#https://github.com#g')
-  echo "[$(date +%H:%M:%S)]: The URL for the latest release was extracted as $LATEST_VELOCIRAPTOR_LINUX_URL"
-  echo "[$(date +%H:%M:%S)]: Attempting to download..."
-  wget -P /opt/velociraptor --progress=bar:force "$LATEST_VELOCIRAPTOR_LINUX_URL"
-  if [ "$(file /opt/velociraptor/velociraptor*linux-amd64 | grep -c 'ELF 64-bit LSB executable')" -eq 1 ]; then
-    echo "[$(date +%H:%M:%S)]: Velociraptor successfully downloaded!"
-  else
-    echo "[$(date +%H:%M:%S)]: Failed to download the latest version of Velociraptor. Please open a DetectionLab issue on Github."
-    return
-  fi
-
+  # Keep the version the same as in scripts/install-velociraptor.ps1
+  local version=0.77.6 config=/etc/velociraptor/server.config.yaml code
+  local url="https://github.com/Velocidex/velociraptor/releases/download/v$version/velociraptor-v$version-linux-amd64.gz"
+  echo "[$(date +%H:%M:%S)]: Installing Velociraptor $version..."
+  mkdir -p /opt/velociraptor /etc/velociraptor
   cd /opt/velociraptor || exit 1
-  mv velociraptor-*-linux-amd64 velociraptor
-  chmod +x velociraptor
-  # Generate a fresh server config with valid certificates and correct bindings
-  echo "[$(date +%H:%M:%S)]: Generating Velociraptor server configuration..."
-  mkdir -p /etc/velociraptor /opt/velociraptor/logs
-  IP=$(ip -4 addr show eth1 | awk '/inet / {split($2,a,"/"); print a[1]}' | head -1)
-  [ -z "$IP" ] && IP=192.168.57.105
-  cat > /tmp/vr_merge.json << VRJSON
-{
-  "GUI": {"bind_address": "0.0.0.0", "bind_port": 9999, "public_url": "https://$IP:9999/app/index.html"},
-  "Frontend": {"hostname": "logger", "bind_address": "0.0.0.0", "bind_port": 9000},
-  "Client": {"server_urls": ["https://$IP:9000/"], "use_self_signed_ssl": true, "pinned_server_name": "VelociraptorServer"},
-  "Datastore": {"location": "/opt/velociraptor", "filestore_directory": "/opt/velociraptor"},
-  "Logging": {"output_directory": "/opt/velociraptor/logs"}
-}
-VRJSON
-  ./velociraptor config generate --merge_file /tmp/vr_merge.json > /etc/velociraptor/server.config.yaml
-
-  echo "[$(date +%H:%M:%S)]: Creating Velociraptor dpkg..."
-  ./velociraptor --config /etc/velociraptor/server.config.yaml debian server
-  echo "[$(date +%H:%M:%S)]: Cleanup velociraptor package building leftovers..."
-  rm -rf /opt/velociraptor/logs
-  echo "[$(date +%H:%M:%S)]: Installing the dpkg..."
-  if dpkg -i velociraptor*server*.deb >/dev/null; then
-    echo "[$(date +%H:%M:%S)]: Installation complete!"
-    # Ensure correct permissions for the service user
-    if id velociraptor >/dev/null 2>&1; then
-      chown root:velociraptor /etc/velociraptor/server.config.yaml || true
-      chmod 640 /etc/velociraptor/server.config.yaml || true
-      chown -R velociraptor:velociraptor /opt/velociraptor || true
-    fi
-
-    systemctl daemon-reload
-    # Prefer the packaged server unit
-    VR_UNIT="velociraptor_server"
-    if ! systemctl list-unit-files | grep -qi '^velociraptor_server\.service'; then VR_UNIT="velociraptor"; fi
-
-    systemctl enable "$VR_UNIT" 2>/dev/null || true
-    systemctl restart "$VR_UNIT" 2>/dev/null || systemctl start "$VR_UNIT" 2>/dev/null || true
-
-    # Allow port 9999 if UFW is active
-    if command -v ufw >/dev/null 2>&1; then
-      if ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow 9999/tcp || true
-      fi
-    fi
-
-    # Wait for GUI to listen on 9999
-    echo "[$(date +%H:%M:%S)]: Waiting for Velociraptor GUI on :9999..."
-    for i in $(seq 1 20); do
-      if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":9999$"; then
-        echo "[$(date +%H:%M:%S)]: Velociraptor is listening on port 9999."
-        break
-      fi
-      sleep 3
-    done
-    # Ensure fallback unit is disabled if present
-    systemctl disable --now velociraptor-standalone.service 2>/dev/null || true
-    rm -f /etc/systemd/system/velociraptor-standalone.service
-    systemctl daemon-reload
-  else
-    echo "[$(date +%H:%M:%S)]: Failed to install the dpkg"
+  rm -f ./*.deb ./*.gz # Left over from earlier builds
+  if ! curl -fsSL --retry 3 "$url" | gunzip >velociraptor || ! file velociraptor | grep -q 'ELF 64-bit'; then
+    echo "[$(date +%H:%M:%S)]: Unable to download Velociraptor from $url. Continuing without it."
     return
   fi
+  chmod +x velociraptor
+
+  # The Windows hosts only trust the CA in resources/velociraptor, which is valid until 2032.
+  # The server certificates in that config have expired, so sign new ones with the same CA.
+  echo "[$(date +%H:%M:%S)]: Creating the Velociraptor server configuration..."
+  if ! ./velociraptor --config /vagrant/resources/velociraptor/server.config.yaml config reissue_certs --validity 3650 >"$config"; then
+    echo "[$(date +%H:%M:%S)]: Unable to create the Velociraptor certificates. Continuing without Velociraptor."
+    return
+  fi
+
+  if ! ./velociraptor --config "$config" debian server || ! dpkg -i velociraptor*server*.deb >/dev/null; then
+    echo "[$(date +%H:%M:%S)]: Unable to install the Velociraptor package. Continuing without it."
+    return
+  fi
+  systemctl stop velociraptor_server
+  chown root:velociraptor "$config"
+  chmod 640 "$config"
+  chown -R velociraptor:velociraptor /opt/velociraptor
+  # A box that came with Velociraptor installed can have another password for admin
+  sudo -u velociraptor ./velociraptor --config "$config" user add --role administrator admin changeme
+  systemctl enable velociraptor_server
+  systemctl start velociraptor_server
+
+  for _ in $(seq 1 30); do
+    code=$(curl -ks -m 5 -o /dev/null -w '%{http_code}' -u admin:changeme https://127.0.0.1:9999/app/index.html)
+    if [ "$code" = 200 ]; then
+      echo "[$(date +%H:%M:%S)]: Velociraptor is running on port 9999."
+      return
+    fi
+    sleep 2
+  done
+  echo "[$(date +%H:%M:%S)]: Velociraptor is not answering on port 9999 (HTTP code $code). Check: journalctl -u velociraptor_server"
 }
 
 install_suricata() {
@@ -1059,6 +1008,10 @@ finalize_splunk() {
   fi
   stop_splunk
   install_splunk_license
+  # Done here so that a box that came with Splunk installed also gets the current rules
+  if [ -d /opt/splunk/etc/apps/TA-microsoft-sysmon ]; then
+    cp /vagrant/resources/splunk_server/sysmon_ta_props.conf /opt/splunk/etc/apps/TA-microsoft-sysmon/default/props.conf
+  fi
   chown -R splunk:splunk /opt/splunk
   /opt/splunk/bin/splunk disable boot-start --run-as-root >/dev/null 2>&1
   # Older Splunk releases may not know --run-as-root

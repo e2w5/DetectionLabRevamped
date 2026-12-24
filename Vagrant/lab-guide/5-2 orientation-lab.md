@@ -47,9 +47,9 @@ All hosts are on the host-only network `192.168.57.0/24`. The Windows hosts are 
 | Host | IP Address | Role / Key Services |
 | --- | --- | --- |
 | logger (Ubuntu 24.04) | 192.168.57.105 | Splunk Enterprise, Fleet, Zeek, Suricata, Guacamole, Velociraptor server |
-| dc (Windows Server 2022) | 192.168.57.102 | Domain controller, DNS, Group Policy (auditing, PowerShell logging, event forwarding), Sysmon, osquery, Splunk forwarder |
+| dc (Windows Server 2022) | 192.168.57.102 | Domain controller, DNS, Group Policy (auditing, PowerShell logging, event forwarding), Sysmon, osquery, Splunk forwarder, Velociraptor client |
 | wef (Windows Server 2022) | 192.168.57.103 | Windows Event Collector (collects events from the other hosts), PowerShell transcript share `\\wef\pslogs`, osquery, Splunk forwarder |
-| win11 (Windows 11) | 192.168.57.104 | Employee workstation, Sysmon, osquery, Splunk forwarder |
+| win11 (Windows 11) | 192.168.57.104 | Employee workstation, Sysmon, osquery, Splunk forwarder, Velociraptor client |
 
 The Windows hosts also contain red team tools: Mimikatz, PowerSploit, BadBlood, PurpleSharp and Atomic Red Team.
 
@@ -59,9 +59,10 @@ The Windows hosts also contain red team tools: Mimikatz, PowerSploit, BadBlood, 
 | Windows hosts and domain | RDP or VirtualBox console | `vagrant` | `vagrant` |
 | Splunk | <https://192.168.57.105:8000> | `admin` | `changeme` |
 | Fleet | <https://192.168.57.105:8412> | `admin@detectionlab.network` | `Fl33tpassword!` |
+| Velociraptor | <https://192.168.57.105:9999> | `admin` | `changeme` |
 | Guacamole (remote desktop in the browser) | <http://192.168.57.105:8080/guacamole> | `vagrant` | `vagrant` |
 
-Splunk and Fleet use self-signed certificates, so your browser shows a warning. Choose **Advanced -> Proceed**. Velociraptor (<https://192.168.57.105:9999>) is not used in this lab.
+Splunk, Fleet and Velociraptor use self-signed certificates, so your browser shows a warning. Choose **Advanced -> Proceed**. The exercises do not use Velociraptor, but you can open it to look at `dc` and `win11`.
 
 ## Exercise 1 - Baseline Connectivity & Access
 1. Check that the VM files are on your D: drive. The folder `D:\Mirror\VM\Intrusion Response\prebuilt` should contain `logger.box`, `dc.box`, `wef.box` and `win11.box`. If they are missing, run the CleanSync script on the D: drive to copy them from the lab server.

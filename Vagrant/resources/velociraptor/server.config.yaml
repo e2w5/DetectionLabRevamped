@@ -63,6 +63,7 @@ API:
 GUI:
   bind_address: 0.0.0.0
   bind_port: 9999
+  public_url: https://192.168.57.105:9999/app/index.html
   gw_certificate: |
     -----BEGIN CERTIFICATE-----
     MIIDQjCCAiqgAwIBAgIRALRKeTsJ+X7nahWPBSV4FrwwDQYJKoZIhvcNAQELBQAw
